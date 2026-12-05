@@ -1,0 +1,5 @@
+Source: actual TGEEK-MosDNS-2.2.3-r1-installfix archive and 2.2.4 RC1 archive inspected.
+Static checks: BusyBox ash syntax PASS, Python compilation PASS.
+Local unit tests: 8 PASS (A/B/C classification, conflict, partial/unknown owners, netstat parser, generator idempotence, Nikki planning, real local simulated DNS TCP/UDP exchange).
+Not performed: live OpenWrt installation, real DNS migration/rollback, reboot, DHCP, IPv6, LuCI, production upstream verification.
+Candidate only; no GitHub push.
