@@ -273,4 +273,6 @@ ls -ld /var/lock/tgeek-mosdns-v21.lock
 - [版本变更说明](releases/2.2.4-r2/CHANGELOG.md)
 - [安装包 SHA256](releases/2.2.4-r2/TGEEK-MosDNS-2.2.4-r2.tar.gz.sha256)
 
-当前仅同步文档和校验值，完整安装包尚未上传到此仓库。
+- [完整源码](releases/2.2.4-r2/)
+- [RC2 预发布](https://github.com/yuanyunxing-crypto/tgeek-mosdns-v2.2.1-stable/releases/tag/v2.2.4-r2)
+- [下载安装包](https://github.com/yuanyunxing-crypto/tgeek-mosdns-v2.2.1-stable/releases/download/v2.2.4-r2/TGEEK-MosDNS-2.2.4-r2.tar.gz)
