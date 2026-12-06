@@ -1,7 +1,7 @@
 # TGEEK MosDNS + Ads Updater 统一安装与维护手册
 
 > **2.2.4-r3-rc2 候选版 · 待实机验收**
-> [在线安装指南](releases/2.2.4-r3-rc2/INSTALL-ONLINE.md) · [源码及原包 README](releases/2.2.4-r3-rc2/) · [下载 tar.gz](https://raw.githubusercontent.com/yuanyunxing-crypto/tgeek-mosdns-v2.2.1-stable/main/releases/2.2.4-r3-rc2/TGEEK-MosDNS-2.2.4-r3-rc2.tar.gz) · [SHA256](releases/2.2.4-r3-rc2/TGEEK-MosDNS-2.2.4-r3-rc2.tar.gz.sha256)
+> [GitHub 预发布](https://github.com/yuanyunxing-crypto/tgeek-mosdns-v2.2.1-stable/releases/tag/v2.2.4-r3-rc2) · [在线安装指南](releases/2.2.4-r3-rc2/INSTALL-ONLINE.md) · [源码及原包 README](releases/2.2.4-r3-rc2/) · [下载 tar.gz](https://raw.githubusercontent.com/yuanyunxing-crypto/tgeek-mosdns-v2.2.1-stable/main/releases/2.2.4-r3-rc2/TGEEK-MosDNS-2.2.4-r3-rc2.tar.gz) · [SHA256](releases/2.2.4-r3-rc2/TGEEK-MosDNS-2.2.4-r3-rc2.tar.gz.sha256)
 
 版本：MosDNS v2.2.2 / Ads Updater v2.0.6 · 2026-11-25
 
