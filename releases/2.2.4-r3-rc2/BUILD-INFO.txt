@@ -1,0 +1,10 @@
+Source: based on the prior TGEEK MosDNS 2.2.4-r3-rc1 package and the user's actual OpenWrt 24.10.5 / luci-app-mosdns 1.7.14-r1 rules.js and ACL inspection.
+LuCI fix: structural, whitespace-insensitive matching for the compact rules.js layout; only adds a tab to the existing Rules view. The installer aborts if the array/save/remove anchors are missing or ambiguous.
+Execution fix: the core now dispatches `custom-local` through the existing update lock to `/usr/bin/tgeek-mosdns-custom-local`; LuCI save and rollback use that supported command path.
+ACL: adds only execute permission for `/usr/bin/tgeek-mosdns` and write permission for the fixed `/tmp/tgeek-mosdns-custom-local.stage`; existing `/etc/mosdns/rule/*` permissions remain unchanged.
+Shell checks: setup.sh syntax PASS; core shell syntax PASS; install.sh and upgrade.sh syntax PASS.
+Python checks: custom-local helper and LuCI integration py_compile PASS.
+JavaScript checks: minified 1.7.14-r1-style fixture and formatted fixture both pass Node.js --check.
+Unit tests: 21 PASS, including minified/pretty LuCI patching, ACL wildcard preservation, idempotent install and rollback, custom domain validation, transactional apply/manual rollback, injected DNS verification and port-topology failure auto-rollback, upstream-change rejection, A/B/C port classification, conflict handling, generator idempotence, Nikki planning and simulated DNS TCP/UDP.
+Not performed: live OpenWrt install/upgrade, browser-side LuCI save/rollback, actual upstream verification after adding a domain, reboot, DHCP renew, IPv6 or production rollback.
+Release state: RC2 candidate only. Run `sh setup.sh preflight` first; do not install until it passes. The previous RC1 preflight failed before any persistent modification according to the supplied log.

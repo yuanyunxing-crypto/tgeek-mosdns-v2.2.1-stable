@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""TGEEK DNS layout manager. Requires Python 3 standard library, root, UCI mode."""
+import argparse, contextlib, ipaddress, json, os, pathlib, re, shlex, shutil, signal, socket, struct, subprocess, sys, time
+P=pathlib.Path
+LIVE=P('/var/etc/mosdns.json'); INIT=P('/etc/init.d/mosdns'); LOCK=P('/var/lock/tgeek-mosdns-v21.lock'); BACK=P('/etc/mosdns/tgeek-layout-backup')
+NIK=P('/etc/nikki/run/config.yaml'); RLOCK=P('/etc/mosdns/redirect.lock')
+class Error(Exception): pass
+def require(v,msg):
+    if not v: raise Error(msg)
+def cmd(*a, optional=False, timeout=30):
+    p=subprocess.run(a,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=timeout)
+    if p.returncode and not optional: raise Error('命令失败: '+ ' '.join(a[:3])+' '+p.stderr.strip()[:250])
+    return p.stdout.strip() if not p.returncode else ''
+def get(k,default=''): return cmd('uci','-q','get',k,optional=True) or default
+def u(*a): return cmd('uci',*a)
+def setv(k,v): u('set',k+'='+str(v))
+def delete(k): cmd('uci','-q','delete',k,optional=True)
+def services(s,act): cmd('/etc/init.d/'+s,act,timeout=90)
+def running(s): return bool(cmd('pidof',{'nikki':'mihomo'}.get(s,s),optional=True))
+def listener_rows(text):
+    out=[]
+    for ln in text.splitlines():
+        a=ln.split()
+        if not a or not re.fullmatch(r'(tcp|udp)6?',a[0]) or len(a)<6: continue
+        try: port=int(a[3].rsplit(':',1)[1])
+        except (ValueError,IndexError): continue
+        out.append((a[0][:3],port,a[3],a[-1].split('/')[-1]))
+    return out
+def listeners(): return listener_rows(cmd('netstat','-lnptu'))
+def owner(rows,port,name=None):
+    x=[r for r in rows if r[1]==port]
+    if name is None: return not x
+    return bool(x) and {r[3] for r in x}=={name} and {r[0] for r in x}=={'tcp','udp'}
+def plugins():
+    d=json.loads(LIVE.read_text()); ps=d['plugins']; require(len({x['tag'] for x in ps})==len(ps),'JSON 存在重复插件 tag');return {p['tag']:p for p in ps}
+def entry(ps,port,tag,local=False):
+    x=[p for p in ps.values() if p.get('type') in ('udp_server','tcp_server') and str(p.get('args',{}).get('listen','')).endswith(':'+str(port))]
+    return len(x)==2 and {p['type'] for p in x}=={'udp_server','tcp_server'} and all(p['args'].get('entry')==tag and (not local or p['args']['listen']=='127.0.0.1:'+str(port)) for p in x)
+def section():
+    rows=cmd('uci','show','dhcp').splitlines(); names=[r.split('=')[0] for r in rows if r.endswith('=dnsmasq')];require(len(names)==1,'dnsmasq 配置段不唯一');return names[0]
+def lanip():
+    d=json.loads(cmd('ubus','call','network.interface.lan','status'));return d['ipv4-address'][0]['address']
+def servers(sec): return shlex.split(get(sec+'.server'))
+def skip(d,o):
+    for i in range(128):
+        n=d[o];o+=1
+        if n==0:return o
+        if n&192==192:return o+1
+        require(n<=63,'DNS label 异常');o+=n
+    raise Error('DNS label 超长')
+def exact(s,n):
+    b=b''
+    while len(b)<n:
+        c=s.recv(n-len(b));require(c,'TCP DNS 响应提前关闭');b+=c
+    return b
+def query(host,port,domain,tcp,real=True):
+    tid=int.from_bytes(os.urandom(2),'big');q=struct.pack('!6H',tid,256,1,0,0,0)+b''.join(bytes([len(x)])+x.encode() for x in domain.split('.'))+b'\0'+struct.pack('!HH',1,1)
+    family=socket.AF_INET6 if ':' in host else socket.AF_INET
+    with socket.socket(family,socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as s:
+        s.settimeout(5);s.connect((host,port))
+        if tcp:s.sendall(struct.pack('!H',len(q))+q);d=exact(s,struct.unpack('!H',exact(s,2))[0])
+        else:s.send(q);d=s.recv(65535)
+    i,f,qd,an,_,_=struct.unpack_from('!6H',d);require(i==tid and f&0x8000 and not f&0x0200 and f&15==0,'DNS 响应错误');o=12;ips=[]
+    for _ in range(qd):o=skip(d,o)+4
+    for _ in range(an):
+        o=skip(d,o);typ,cl,ttl,n=struct.unpack_from('!HHIH',d,o);o+=10
+        if typ==1 and cl==1 and n==4:ips.append(ipaddress.IPv4Address(d[o:o+n]))
+        o+=n
+    require(any(a.is_global and a not in ipaddress.ip_network('198.18.0.0/15') for a in ips) if real else bool(ips),f'{host}:{port} {domain} 未返回预期 A 地址');return [str(a) for a in ips]
+def probe(host,port,domains=('www.baidu.com','www.google.com')):
+    for d in domains:
+        for tcp in (False,True): print(f'PASS {host}:{port} {"TCP" if tcp else "UDP"} {d} {query(host,port,d,tcp)}',flush=True)
+def topology():
+    require(get('mosdns.config.configfile')==str(LIVE),'不是 UCI 生成配置');require(running('mosdns'),'MosDNS 未运行')
+    sec=section();m=int(get('mosdns.config.listen_port','5335'));d=int(get(sec+'.port','53'));ps=plugins();rows=listeners()
+    require(m in (53,5335),'非标准主端口，停止，不强制迁移');require(entry(ps,m,'main_sequence'),'主监听器与 main_sequence 不一致')
+    require(owner(rows,m,'mosdns'),'MosDNS 主端口的 TCP/UDP 归属异常');require('forward_local' in ps and 'forward_remote' in ps,'缺少国内/国外上游')
+    for name in ('forward_local','forward_remote'):
+        ups=ps[name]['args'].get('upstreams',[]);require(ups,'上游为空: '+name)
+        for x in ups: require(not re.search(r'(^|//)(127\.|localhost(?:[:/]|$)|\[::1\]|0\.0\.0\.0)',x['addr'],re.I),'发现回环上游: '+name)
+    c=entry(ps,5335,'tgeek_direct_local',True) and ps.get('tgeek_direct_local',{}).get('args')==[{'exec':'$forward_local'}]
+    if m==5335 and d==53 and owner(rows,53,'dnsmasq') and running('dnsmasq') and get(sec+'.noresolv')=='1' and servers(sec)==['127.0.0.1#5335'] and get('mosdns.config.tgeek_direct_dns','0')!='1': mode='A'
+    elif m==53 and d==0 and running('dnsmasq') and owner(rows,5335) and not any(k.startswith('tgeek_direct_') for k in ps) and get('mosdns.config.tgeek_direct_dns','0')!='1':mode='B'
+    elif m==53 and d==0 and running('dnsmasq') and c and owner(rows,5335,'mosdns') and get('mosdns.config.tgeek_direct_dns','0')=='1':mode='C'
+    else:mode='unknown'
+    return mode,sec,m,d,ps,rows
+
+def check_a(sec):
+    # Check actual dnsmasq generated config and external config; refuse any extra upstream.
+    pids=cmd('pidof','dnsmasq').split(); configs=set()
+    for pid in pids:
+        try:a=P('/proc/'+pid+'/cmdline').read_bytes().decode(errors='replace').split('\0')
+        except OSError:continue
+        if '-C' in a:configs.add(a[a.index('-C')+1])
+    require(len(configs)==1,'无法唯一确认 dnsmasq 生成配置')
+    lines=P(configs.pop()).read_text().splitlines()
+    require('no-resolv' in lines and [x for x in lines if x.startswith('server=')]==['server=127.0.0.1#5335'],'dnsmasq 实际上游不是唯一 MosDNS 转发')
+    extra=[P('/etc/dnsmasq.conf')]
+    for line in lines:
+        if line.startswith('conf-file='):extra.append(P(line.split('=',1)[1]))
+        if line.startswith('conf-dir='):
+            directory=P(line.split('=',1)[1].split(',')[0]);extra.extend(x for x in directory.glob('*') if x.is_file())
+    for path in set(extra):
+        if path.exists():require(not re.search(r'^\s*(server|resolv-file|servers-file|conf-dir|conf-file)\s*=',path.read_text(),re.M),'dnsmasq 外部配置含其他上游或嵌套配置: '+str(path))
+def verify(target=None):
+    mode,sec,m,d,ps,rows=topology();print(f'模式={mode} MosDNS={m} dnsmasq={d}',flush=True)
+    require(mode!='unknown','端口/UCI/实际进程不一致；仅报告，禁止自动修改')
+    require(target is None or mode==target,'目标模式未生效')
+    if mode=='A':check_a(sec)
+    if mode=='C':require((INIT.read_text()).count('TGEEK-DIRECT-DNS-R1')==1,'C 模式生成器标记缺失或重复')
+    if mode=='A':
+        require(get('mosdns.config.local_dns_redirect','0')!='1','A 模式存在原生 DNS 劫持，可能绕过 dnsmasq；请先核对')
+        require(not cmd('nft','list','chain','inet','fw4','tgeek_dns_guard',optional=True),'A 模式不能使用仅支持主端口 53 的旧 DNS Guard')
+    if mode in ('B','C'):
+        require(get('mosdns.config.redirect','0')!='1' and not RLOCK.exists(),'MosDNS 原生 dnsmasq 转发仍开启或存在旧锁；请显式修复')
+    if running('nikki'):
+        np=get('nikki.mixin.dns_listen','[::]:1053').rsplit(':',1)[-1]
+        if get('nikki.mixin.dns_enabled','1')=='1':
+            require(np.isdigit() and owner(rows,int(np),'mihomo'),'Nikki DNS 实际监听异常')
+            for tcp in (False,True): print('PASS Nikki DNS',np,'TCP' if tcp else 'UDP',query('127.0.0.1',int(np),'www.baidu.com',tcp,False))
+        nd=nikki_dns()
+        require(mode!='B' or not (refers_local(direct_values(nd)) or refers_local53(direct_values(nd))),'B 模式仍有 DIRECT 指向本地 53/5335')
+    probe('127.0.0.1',m);probe(lanip(),53)
+    if mode=='C':probe('127.0.0.1',5335,('www.baidu.com',))
+    print('PASS 端口、配置结构及本机 TCP/UDP 查询；仍需 LAN 客户端/实际上游及 DHCP 续租验收',flush=True)
+    return mode
+
+def generator(block):
+    s=INIT.read_text();mark='    # TGEEK-DIRECT-DNS-R1\n';anchor=re.findall(r'^[ \t]*# plugin: udp_server[ \t]*$',s,re.M);require(len(anchor)==1,'无法唯一定位 MosDNS 生成器')
+    if mark in s:require(s.count(mark)==1 and block in s,'旧 DIRECT 生成器结构不完全匹配，停止')
+    else:require('tgeek_direct_local' not in s and 'TGEEK-DIRECT-DNS-R1' not in s,'未知 DIRECT 生成器，停止');s=s.replace(anchor[0],block+anchor[0],1)
+    return s
+
+def nikki_dns():
+    if not running('nikki'):return None
+    require(shutil.which('yq'),'Nikki 正在运行，模式迁移需 yq v4 检查现有 DIRECT，先安装 yq（不会自动安装）')
+    return json.loads(cmd('yq','-o=json','.dns',str(NIK)))
+def direct_values(d):return d.get('direct-nameserver',[]) if isinstance(d,dict) else []
+def refers_local(vals):return any(re.search(r'(127\.0\.0\.1|localhost|\[::1\])(?::|#)5335\b',str(v)) for v in vals)
+def refers_local53(vals):return any(re.search(r'(?:^|://)(127\.0\.0\.1|localhost|\[::1\]|::1)(?::53)?(?:$|[?#])',str(v),re.I) for v in vals)
+def nikki_plan(target,link,dns):
+    if not link:
+        require(target=='C' or not refers_local(direct_values(dns)),'现有 Nikki DIRECT 指向旧 5335；请选择 --direct external 或在 Nikki 手工改上游后重试')
+        require(target!='B' or not refers_local53(direct_values(dns)),'B 模式 DIRECT 指向本机 53；请选择 --direct external');return None
+    require(dns is not None,'Nikki 未运行，无法验证联动；请保持手动');require(link!='local' or target=='C','仅 C 模式可自动联动国内专用入口')
+    vals=['udp://127.0.0.1:5335'] if link=='local' else None
+    return vals
+
+def snapshot(paths):
+    BACK.mkdir(mode=0o700,parents=True,exist_ok=True);b=BACK/(time.strftime('%Y%m%d-%H%M%S')+'-'+str(os.getpid()));b.mkdir(mode=0o700)
+    manifest={};state={s:running(s) for s in ('mosdns','dnsmasq','nikki')}
+    for i,p in enumerate(paths):
+        p=P(p);require(not p.is_symlink(),'备份路径是符号链接: '+str(p));key=str(i) if p.exists() else None
+        if key is not None:require(p.is_file(),'备份路径不是普通文件: '+str(p));shutil.copy2(p,b/key)
+        manifest[str(p)]=key
+    (b/'manifest.json').write_text(json.dumps({'files':manifest,'services':state}));print('备份: '+str(b),flush=True);return b
+
+def restore(b,nikki=False):
+    data=json.loads((b/'manifest.json').read_text());errors=[]
+    for s in (['nikki'] if nikki else [])+['mosdns','dnsmasq']:
+        try:services(s,'stop')
+        except Exception as e:errors.append(str(e))
+    for name,key in data['files'].items():
+        try:
+            p=P(name)
+            if key is None:p.unlink(missing_ok=True)
+            else:shutil.copy2(b/key,p)
+        except Exception as e:errors.append(str(e))
+    for s in ('mosdns','dhcp','nikki'):cmd('uci','revert',s,optional=True)
+    for s in ['dnsmasq','mosdns']+(['nikki'] if nikki else []):
+        if data['services'][s]:
+            try:services(s,'start')
+            except Exception as e:errors.append(str(e))
+    if errors:raise Error('回滚存在错误: '+'; '.join(errors))
+    print('已恢复备份文件及原服务状态（请再次检查网络）: '+str(b),flush=True)
+
+def apply(args):
+    target=args.mode
+    if target=='auto':verify();return
+    mode,sec,m,d,ps,rows=topology();print('当前模式='+mode+' 目标模式='+target,flush=True)
+    if mode==target and not args.direct and not args.repair:verify(target);return
+    require(mode!='unknown' or args.repair,'当前不一致，需明确 --repair；建议先恢复旧版正常 DNS')
+    if mode!='unknown' and not args.repair:verify(mode)
+    else:probe('127.0.0.1',m)
+    for s in ('mosdns','dhcp','nikki'):
+        if P('/etc/config/'+s).exists():require(not cmd('uci','changes',s),'存在未提交配置: '+s)
+    if RLOCK.exists():
+        require(all(re.fullmatch(r'(rebind_protection|rebind_localhost|noresolv|resolvfile|cachesize)=[^\n]*',l) for l in RLOCK.read_text().splitlines()),'未知原生 redirect.lock，拒绝删除')
+    require(not any(r[1] in (53,5335) and r[3] not in ('mosdns','dnsmasq') for r in rows),'未知进程占用目标端口')
+    require(not any(r[1]==5335 and r[3]=='mosdns' for r in rows) or not any(r[1]==5335 and r[3]=='dnsmasq' for r in rows),'5335 已存在多个进程，停止')
+    if target=='A':
+        require(get('mosdns.config.local_dns_redirect','0')!='1','请先在 LuCI 关闭原生本地 DNS 劫持，不能自动改变防火墙')
+        require(not cmd('nft','list','chain','inet','fw4','tgeek_dns_guard',optional=True),'DNS Guard 只支持 53，请先按旧文档处理')
+        require(all(x in ('127.0.0.1#5335',) for x in servers(sec)),'有自定义 dnsmasq 上游，拒绝覆盖')
+    require(not P('/etc/config/nikki').exists() or running('nikki'),'Nikki 已安装但未运行；不能安全验证 DIRECT，先手工确认并启动或卸载未用服务')
+    dns=nikki_dns();vals=nikki_plan(target,args.direct,dns)
+    if args.direct=='external':
+        require(args.dns,'--direct external 需要 --dns 指定地址');vals=args.dns
+        for x in vals: require(ipaddress.ip_address(x).is_global,'DIRECT 需要公网 DNS IP')
+    profile=None;niksec=None
+    if vals is not None:
+        require(get('nikki.mixin.mixin_file_content','0')=='0','未知 YAML 混入来源，拒绝覆盖')
+        if get('nikki.mixin.dns_nameserver','0')=='1':
+            ns=[x.split('=')[0].rsplit('.',1)[0] for x in cmd('uci','show','nikki').splitlines() if x.endswith(".type='direct-nameserver'")];require(len(ns)==1 and get(ns[0]+'.enabled','1')=='1','DIRECT UCI 段不唯一或未启用');niksec=ns[0]
+        else:
+            name=get('nikki.config.profile');require(re.fullmatch(r'file:[A-Za-z0-9_.-]+\.ya?ml',name),'仅支持本地 profile，其他来源请手工联动');profile=P('/etc/nikki/profiles')/name[5:];require(profile.is_file() and not profile.is_symlink(),'profile 文件无效')
+    block=(P(__file__).resolve().parent/'direct-generator.inc').read_text() if (P(__file__).resolve().parent/'direct-generator.inc').exists() else P('/usr/share/tgeek-mosdns/direct-generator.inc').read_text()
+    gen=generator(block);original_upstreams={k:ps[k]['args'] for k in ('forward_local','forward_remote')};original_main=ps['main_sequence']
+    paths=[INIT,LIVE,P('/etc/config/mosdns'),P('/etc/config/dhcp'),P('/etc/config/nikki'),RLOCK,P('/etc/crontabs/root'),P('/etc/mosdns/cache.dump')]
+    if profile:paths.append(profile)
+    b=snapshot(paths)
+    try:
+        # Stage syntax check before stopping services. UCI commits are provisional until verification.
+        stage=b/'generator.new';stage.write_text(gen);cmd('sh','-n',str(stage))
+        if mode!=target or args.repair:
+            services('mosdns','stop');services('dnsmasq','stop')
+            INIT.write_text(gen)
+            setv('mosdns.config.listen_port',5335 if target=='A' else 53);setv('mosdns.config.tgeek_direct_dns',1 if target=='C' else 0)
+            # Disable native dnsmasq rewrite; preserve backup of redirect.lock instead of allowing native sed to delete user server lists.
+            setv('mosdns.config.redirect',0);RLOCK.unlink(missing_ok=True)
+            setv(sec+'.port',53 if target=='A' else 0)
+            if target=='A':
+                if get(sec+'.listen_address')=='127.0.0.1':delete(sec+'.listen_address')
+                delete(sec+'.server');u('add_list',sec+'.server=127.0.0.1#5335');setv(sec+'.noresolv',1);setv(sec+'.cachesize',0)
+            else:
+                if '127.0.0.1#5335' in servers(sec):u('del_list',sec+'.server=127.0.0.1#5335')
+            u('commit','mosdns');u('commit','dhcp')
+            services('dnsmasq','start');services('mosdns','start');time.sleep(3)
+        if vals is not None:
+            if niksec:
+                delete(niksec+'.nameserver')
+                for x in vals:u('add_list',niksec+'.nameserver='+x)
+            else:
+                # yq v4 accepts JSON as YAML input via load(), from a separate private file.
+                f=b/'direct.json';f.write_text(json.dumps(vals));cmd('yq','-i','.dns.direct-nameserver = load("'+str(f)+'")',str(profile))
+            setv('nikki.mixin.dns_direct_nameserver_follow_policy',0);u('commit','nikki');services('nikki','restart');time.sleep(3)
+            after=nikki_dns();require(direct_values(after)==vals and after.get('direct-nameserver-follow-policy') is False,'Nikki DIRECT 未生效')
+            strip=lambda x:{k:v for k,v in x.items() if k not in ('direct-nameserver','direct-nameserver-follow-policy')}
+            require(strip(after)==strip(dns),'Nikki 其他 DNS 配置改变，回滚')
+        verify(target)
+        after=plugins();require({k:after[k]['args'] for k in original_upstreams}==original_upstreams and after['main_sequence']==original_main,'MosDNS 上游或主流程改变')
+        (b/'verified').touch();print('PASS 事务完成；备份保留: '+str(b))
+    except BaseException:
+        for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
+        restore(b,vals is not None);raise
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['status','preflight','apply','rollback']);p.add_argument('mode',nargs='?',choices=['auto','A','B','C'],default='auto');p.add_argument('--repair',action='store_true');p.add_argument('--backup');p.add_argument('--direct',choices=['local','external']);p.add_argument('--dns',action='append',default=[]);a=p.parse_args()
+    require(os.geteuid()==0,'需要 root');require(P('/etc/openwrt_release').exists(),'仅支持 OpenWrt')
+    if a.action=='status':
+        for r in listeners():
+            if r[1] in (53,5335,1053,9091):print(*r)
+        mode,sec,m,d,ps,rows=topology();print(f'模式={mode} MosDNS={m} dnsmasq={d}');return
+    if a.action=='preflight':
+        for name in ('mosdns','dhcp','nikki'):
+            if P('/etc/config/'+name).exists():require(not cmd('uci','changes',name),'存在未提交配置: '+name)
+        verify()
+        blockpath=P(__file__).resolve().parent/'direct-generator.inc'
+        if not blockpath.exists():blockpath=P('/usr/share/tgeek-mosdns/direct-generator.inc')
+        generator(blockpath.read_text());return
+    def interrupted(sig,frame):raise Error('操作收到中断信号: '+str(sig))
+    for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):signal.signal(sig,interrupted)
+    LOCK.parent.mkdir(parents=True,exist_ok=True);LOCK.mkdir()
+    try:
+        if a.action=='rollback':
+            require(a.backup,'rollback 需要 --backup 指定完整备份路径')
+            b=P(a.backup).resolve();require(b.parent==BACK.resolve() and (b/'manifest.json').is_file(),'备份目录无效')
+            for name in ('mosdns','dhcp','nikki'):
+                if P('/etc/config/'+name).exists():require(not cmd('uci','changes',name),'存在未提交配置: '+name)
+            restore(b,json.loads((b/'manifest.json').read_text())['services']['nikki']);verify()
+        else:apply(a)
+    finally:LOCK.rmdir()
+if __name__=='__main__':
+    try:main()
+    except (Error,OSError,ValueError,KeyError,IndexError,subprocess.SubprocessError,struct.error) as e:print('ERROR: '+str(e),file=sys.stderr);sys.exit(1)
